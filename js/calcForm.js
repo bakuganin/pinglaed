@@ -38,6 +38,7 @@ document.getElementById('CalculatorForm').addEventListener('submit', function (e
     document.getElementById("CalculatorForm").style.display = "none"
     if (response.ok) {
       document.getElementById("success-form").style.display = "block"
+      if (typeof gtag === 'function') gtag('event', 'generate_lead', { form_name: 'calculator', send_to: 'G-REEXJDEMJS' })
     } else {
       document.getElementById("error-form").style.display = "block"
       console.log('Ошибка отправки формы');

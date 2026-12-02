@@ -41,6 +41,7 @@ document.addEventListener('DOMContentLoaded', function () {
       document.getElementById("BackCall-Form").style.display = "none"
       if (response.ok) {
         document.getElementById("success-form-2").style.display = "block"
+        if (typeof gtag === 'function') gtag('event', 'generate_lead', { form_name: 'callback', send_to: 'G-REEXJDEMJS' })
       } else {
         document.getElementById("error-form-2").style.display = "block"
         console.log('Ошибка отправки формы');
@@ -90,6 +91,7 @@ document.addEventListener('DOMContentLoaded', function () {
     }).then(function (response) {
       if (response.ok) {
         document.getElementById("success-form-3").style.display = "block"
+        if (typeof gtag === 'function') gtag('event', 'generate_lead', { form_name: 'zamer', send_to: 'G-REEXJDEMJS' })
       } else {
         document.getElementById("error-form-3").style.display = "block"
         console.log('Ошибка отправки формы');
