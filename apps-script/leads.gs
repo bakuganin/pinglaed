@@ -41,6 +41,7 @@ const CONFIG = Object.freeze({
 const HEADERS = ['Дата', 'Форма', 'Имя', 'Телефон', 'Детали', 'Страница', 'Письмо'];
 const COLUMN_WIDTHS = [135, 165, 170, 150, 380, 190, 260];
 const STATUS_COLUMN = HEADERS.length;
+const DATE_FORMAT = 'dd.mm.yyyy hh:mm';
 // Подсветка столбца «Письмо» по началу текста.
 const STATUS_STYLES = Object.freeze([
   { prefix: 'ошибка', background: '#fde2e1' },
@@ -291,7 +292,10 @@ function appendLead_(sheetName, lead, status) {
     text_(lead.page),
     text_(status),
   ]);
-  return sheet.getLastRow();
+  const row = sheet.getLastRow();
+  // Формат даты задаём самой строке: он не зависит от того, как оформлены пустые ячейки листа.
+  sheet.getRange(row, 1).setNumberFormat(DATE_FORMAT);
+  return row;
 }
 
 /** Значение как текст: Таблица не превратит его в формулу, число или дату. */
@@ -349,7 +353,7 @@ function prepareLeadSheet_(sheet) {
 
   const rows = sheet.getMaxRows() - 1;
   sheet.getRange(2, 1, rows, HEADERS.length).setVerticalAlignment('top');
-  sheet.getRange(2, 1, rows, 1).setNumberFormat('dd.mm.yyyy hh:mm');
+  sheet.getRange(2, 1, rows, 1).setNumberFormat(DATE_FORMAT);
   sheet.getRange(2, 5, rows, 1).setWrap(true);
 
   const status = sheet.getRange(2, STATUS_COLUMN, rows, 1);
@@ -378,6 +382,7 @@ function prepareSummary_(sheet) {
   const leads = "'" + CONFIG.leadsSheet + "'!";
   const spam = "'" + CONFIG.spamSheet + "'!";
   sheet.clear();
+  const sep = argumentSeparator_(sheet);
 
   sheet.getRange('A1').setValue('Заявки с сайта ' + CONFIG.site).setFontSize(14).setFontWeight('bold');
   sheet.getRange('A2')
@@ -388,13 +393,13 @@ function prepareSummary_(sheet) {
   const labels = [['Всего заявок'], ['За последние 7 дней'], ['За последние 30 дней'], ['В этом месяце'], ['Отсеяно как спам']];
   const formulas = [
     ['=COUNTA(' + leads + 'A2:A)'],
-    ['=COUNTIF(' + leads + 'A2:A,">="&(TODAY()-6))'],
-    ['=COUNTIF(' + leads + 'A2:A,">="&(TODAY()-29))'],
-    ['=COUNTIF(' + leads + 'A2:A,">="&(EOMONTH(TODAY(),-1)+1))'],
+    ['=COUNTIF(' + leads + 'A2:A' + sep + '">="&(TODAY()-6))'],
+    ['=COUNTIF(' + leads + 'A2:A' + sep + '">="&(TODAY()-29))'],
+    ['=COUNTIF(' + leads + 'A2:A' + sep + '">="&(EOMONTH(TODAY()' + sep + '-1)+1))'],
     ['=COUNTA(' + spam + 'A2:A)'],
   ];
   sheet.getRange(4, 1, labels.length, 1).setValues(labels);
-  const counts = sheet.getRange(4, 2, formulas.length, 1).setFontWeight('bold').setHorizontalAlignment('left');
+  sheet.getRange(4, 2, formulas.length, 1).setFormulas(formulas).setFontWeight('bold').setHorizontalAlignment('left');
 
   const query =
     'select year(A), month(A)+1, count(A) where A is not null ' +
@@ -402,34 +407,26 @@ function prepareSummary_(sheet) {
     'order by year(A) desc, month(A)+1 desc ' +
     "label year(A) 'Год', month(A)+1 'Месяц'";
   sheet.getRange('A10').setValue('По месяцам и формам').setFontWeight('bold');
-
-  withCommaLocale_(() => {
-    counts.setFormulas(formulas);
-    sheet.getRange('A11').setFormula('=IFERROR(QUERY(' + leads + 'A2:B,"' + query + '",0),"Пока нет заявок")');
-  });
+  sheet.getRange('A11').setFormula(
+    '=IFERROR(QUERY(' + leads + 'A2:B' + sep + '"' + query + '"' + sep + '0)' + sep + '"Пока нет заявок")'
+  );
 
   sheet.setColumnWidth(1, 220);
   sheet.setColumnWidths(2, 5, 150);
 }
 
 /**
- * Формулы выше записаны через запятую, а Таблица разбирает их по своей локали:
- * в локали «Россия» разделитель «;», и формула превращается в #ERROR!.
- * Поэтому на время записи включаем en_US и сразу возвращаем прежнюю локаль —
- * готовые формулы Таблица сама покажет в формате своей локали.
+ * Разделитель аргументов в формулах. Таблица разбирает формулы из скрипта по своей
+ * локали: где дробная часть пишется через запятую (локаль «Россия»), аргументы
+ * разделяются «;», а формула с запятыми превращается в #ERROR!. Проверяем, как
+ * Таблица показывает 1/2, — саму локаль не трогаем.
  */
-function withCommaLocale_(fn) {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const locale = ss.getSpreadsheetLocale();
-  if (locale === 'en_US') return fn();
-  ss.setSpreadsheetLocale('en_US');
+function argumentSeparator_(sheet) {
+  const probe = sheet.getRange('A1').setFormula('=1/2');
   SpreadsheetApp.flush();
-  try {
-    return fn();
-  } finally {
-    SpreadsheetApp.flush();
-    ss.setSpreadsheetLocale(locale);
-  }
+  const decimalComma = probe.getDisplayValue().indexOf(',') >= 0;
+  probe.clearContent();
+  return decimalComma ? ';' : ',';
 }
 
 // ---------------------------------------------------------------------------
