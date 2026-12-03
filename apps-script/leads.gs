@@ -40,6 +40,8 @@ const CONFIG = Object.freeze({
   // До удаления тегов поле может быть длиннее: в заявку всё равно попадает не больше maxValueLength символов.
   maxRawValueLength: 4000,
   maxRawKeyLength: 300,
+  // В ячейке Таблицы не больше 50 000 символов; в письме детали заявки всегда целиком.
+  maxCellLength: 49000,
 });
 
 const HEADERS = ['Дата', 'Форма', 'Имя', 'Телефон', 'Детали', 'Страница', 'Письмо'];
@@ -69,14 +71,19 @@ const CONSENT_FIELD = /согласен|policy/i;
 // ---------------------------------------------------------------------------
 
 // Убираем только то, что точно похоже на разметку; спорный текст остаётся как есть.
-// «<имя …>» — тег, если:
-//   • у атрибута с латинским именем значение в кавычках: <span class="x">;
-//   • у атрибута разметки (src, href, style, on…) есть значение: <img src=x onerror=alert(1)>;
-//   • дальше есть пара «</имя>»: <o:p>…</o:p>, <B>…</B>;
-//   • это известный тег без атрибутов: <b>, <br/>. Но <B> и <Mark> без пары и «<<frame>>» — это слова.
-// Незакрытый тег в конце текста («… <img src=x onerror=alert(1)//») убираем только по первым двум признакам.
-// Ещё убираем комментарии, <!DOCTYPE>, <?xml …?>, CDATA (текст из него остаётся) и script/style с содержимым.
-// Остаются текстом: «< 5 м», «<3», «<<Track>>», «<s.ivanov@mail.ee>», «<tg:ivan>», «если a<b … a>b», «a<b ja h=2.7 m».
+// «<имя …>» — тег, если имя и атрибуты как в настоящей разметке (латиница; без значения — только checked,
+// nowrap, data-… и т. п.) и при этом:
+//   • у атрибута значение в кавычках сразу после «=»: <span class="x">;
+//   • или дальше есть пара «</имя>»: <o:p>…</o:p>, <B>…</B>, <font color=red>…</font>;
+//   • или это известный тег без атрибутов: <b>, <br/>. Но <B> и <Mark> без пары и «<<frame>>» — это слова.
+// Тег и без этого, если у атрибута разметки (src, href, on…) значение сразу после «=» и до него в «<…>» нет слов
+// текста: <img src=x onerror=alert(1)>. style=, background= и action= так не считаем: «<a month. Background=white».
+// Незакрытый тег в конце текста («… <img src=x onerror=alert(1)//») убираем только по значению атрибута.
+// «</имя>» убираем целиком, а «</имя» без «>» («<b>Срочно</b Перезвоните…») — только «</имя» известного тега.
+// Ещё убираем комментарии, <!DOCTYPE>, <?xml …?>, CDATA (текст из него остаётся) и script/style с содержимым
+// (если есть пара «</script>», то при любых атрибутах).
+// Остаются текстом: «< 5 м», «<3», «<<Track>>», «<s.ivanov@mail.ee>», «<tg:ivan>», «если a<b … a>b», «a<b ja h=2.7 m»,
+// «in <a week, color = "white"», «a<b, laius = "3,2 m"», «=IF(A1<B1, C1="x", 0)».
 const HTML_TAG_NAMES = new Set(
   (
     'a abbr acronym address area article aside audio b base basefont bdi bdo bgsound big blink blockquote body br ' +
@@ -100,8 +107,21 @@ const CELL_TAG_NAMES = new Set(['td', 'th']);
 const BLOCK_TAG_NAMES = new Set(['script', 'style']); // убираются вместе с содержимым
 // Атрибуты, которые бывают только в разметке: если у такого есть значение, это тег.
 const MARKUP_ATTR_RE = /^(?:on[a-z]{3,}|src|srcset|href|xlink:href|style|action|formaction|background|dynsrc|lowsrc|poster|codebase)$/i;
-// У настоящей разметки имена атрибутов латинские: class, href, data-id, xmlns:o. «<b и c="d">» — это текст.
-const ASCII_ATTR_RE = /^[a-z_:@][-\w:.@]*$/i;
+// Из них бывают и словами в тексте: «Room style=loft», «Background=dark blue», «action=-20%».
+const PROSE_ATTR_RE = /^(?:style|background|action)$/i;
+// Имя тега кончается буквой или цифрой, без «,;!?»: «a<b, c="x"», «<B1;», «<a.» — это текст.
+const ELEMENT_NAME_RE = /^[^,;!?]*[\p{L}\p{N}]$/u;
+// Имена атрибутов в разметке латинские: class, data-id, xmlns:o, @click. «week.», «Перезвоните» — это текст.
+const ATTR_NAME_RE = /^[a-z_:@](?:[-\w:.@]*\w)?$/i;
+// Атрибуты, которые пишут без значения: <td nowrap>, <input checked>. Слова в «<a week if possible …>» — не они.
+const BOOLEAN_ATTR_NAMES = new Set(
+  (
+    'allowfullscreen async autofocus autoplay border checked compact contenteditable controls crossorigin declare ' +
+    'default defer disabled download draggable formnovalidate hidden inert ismap itemscope loop multiple muted nohref ' +
+    'nomodule noresize noshade novalidate nowrap open playsinline readonly required reversed scoped seamless selected ' +
+    'spellcheck truespeed'
+  ).split(' ')
+);
 const TITLE_CASE_RE = /^[A-Z](?:[a-z][a-z0-9]*)?$/; // <B>, <Mark>, <Track> — так пишут слова
 const UPPER_CASE_RE = /^[A-Z][A-Z0-9]+$/; // <BR>, <IMG>, <BODY> — старый HTML и наборы для проверки XSS
 // Временные метки на месте убранного (clean_ убирает такие символы из присланного текста).
@@ -120,7 +140,8 @@ const INSTRUCTION_RE = /<\?[a-z][^<>\n]*>/iy; // <?xml …?>
 const BLOCK_END_RE = /<\/(script|style)(?=[\t\n\f\r \/>])[^<>]*>/gi;
 // Для поиска пар «<имя>…</имя>»: имя тега — всё от латинской буквы до пробела, «/», «>» (как в HTML).
 const OPENER_NAME_RE = /<([a-z][^\t\n\f\r \/<>"'=\u0001-\u0005]*)/gi;
-const CLOSER_NAME_RE = /<\/[\t\n\f\r ]*([a-z][^\t\n\f\r \/<>"'=\u0001-\u0005]*)[^<>]*>/gi;
+// После имени — сразу «>» или разделитель: так длинное «</aaaa…» без «>» проверяется за один проход, без перебора.
+const CLOSER_NAME_RE = /<\/[\t\n\f\r ]*([a-z][^\t\n\f\r \/<>"'=\u0001-\u0005]*)(?:[\t\n\f\r \/"'=\u0001-\u0005][^<>]*)?>/gi;
 // Запасной вариант для вложенности глубже MAX_ROUNDS уровней (так пишут только боты): всё, что похоже на тег.
 const LOOSE_TAG_RE = /^<[\u0001-\u0005]*(\/?)[\t\n\f\r \u0001-\u0005]*([a-z][^\t\n\f\r \/<>\u0001-\u0005]*)[^<>]*>$/i;
 const LOOSE_OTHER_RE = /^<[\u0001-\u0005]*[!?][^<>]*>$/;
@@ -131,6 +152,8 @@ const LINK_MARKUP_RE = /<a[\s/](?:"[^"]*"|'[^']*'|[^<>"'])*?href\s*=/i;
 const LINK_MARKUP_LOOSE_RE = /<a[\s/][^>]{0,300}?\bhref\s*=/i;
 const BBCODE_LINK_RE = /\[url=[^\]\s]{1,500}\]|\[url\][^[\]]{1,500}\[\/url\]/i;
 const URL_RE = /(?:https?:\/\/|www\.)[^\s<>"'[\]()]+/gi;
+// Знаки в конце найденной ссылки, которые к ней не относятся: «www.x.ee», www.x.ee… — это www.x.ee.
+const URL_TAIL_CHARS = '/.,;:!?»«“”„‘’›‹…–—';
 // Невидимые символы, которыми прячут теги: «<\u200bb>», «<\u2060a href=…>».
 const INVISIBLE_RE =
   /[\u00ad\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\u3164\ufeff\uffa0\ufff0-\ufff8]|\ud82f[\udca0-\udca3]|\ud834[\udd73-\udd7a]|[\udb40-\udb43][\udc00-\udfff]/g;
@@ -374,23 +397,52 @@ function markupAt_(s, p, ctx, paired, memo) {
     return stickyMarkup_(s, p, CONDITIONAL_RE) || stickyMarkup_(s, p, DOCTYPE_RE);
   }
   if (next === '?') return stickyMarkup_(s, p, INSTRUCTION_RE);
+  if (next === '/') return closerAt_(s, p, ctx);
   const tag = parseTag_(s, p, s.length);
   if (!tag || tag.open) return null; // незакрытый тег в конце текста разбирает stripTrailing_
+  noteLink_(tag, ctx);
+  if (!isTag_(tag, s, p, ctx, paired)) return null;
   const name = tag.name.toLowerCase();
-  if (!tag.closing) {
-    noteLink_(tag, ctx);
-    if (!isTag_(tag, s, p, ctx, paired)) return null;
-    if (BLOCK_TAG_NAMES.has(name) && !TITLE_CASE_RE.test(tag.name)) {
-      const end = blockEnd_(s, tag.end, name, memo);
-      if (end >= 0) return { end: end, mark: MARK_GAP };
-    }
+  if (BLOCK_TAG_NAMES.has(name) && !TITLE_CASE_RE.test(tag.name)) {
+    const end = blockEnd_(s, tag.end, name, memo);
+    if (end >= 0) return { end: end, mark: MARK_GAP };
   }
-  if (UPPER_CASE_RE.test(tag.name) && HTML_TAG_NAMES.has(name)) ctx.upperCaseHtml = true;
-  return { end: tag.end, mark: tagMark_(name, tag.closing) };
+  noteUpperCase_(tag.name, ctx);
+  return { end: tag.end, mark: tagMark_(name, false) };
 }
 
 /**
- * Разбирает «<имя атрибуты>» или «</имя>» с позиции p по правилам HTML. Возвращает null, если это не тег,
+ * Закрывающий тег с позиции p. «</имя>» убираем целиком. Если «>» после имени нет, а дальше текст
+ * («<b>Срочно</b Перезвоните…» — опечатка), убираем только «</имя» известного тега: текст после него остаётся.
+ */
+function closerAt_(s, p, ctx) {
+  // Разбираем только до ближайшего «<» или «>»: кавычки не уводят разбор дальше («</x 'y='</x 'y='…» — быстро).
+  let stop = p + 2;
+  while (stop < s.length && s.charCodeAt(stop) !== 60 && s.charCodeAt(stop) !== 62) stop++;
+  const tag = s.charCodeAt(stop) === 62 ? parseTag_(s, p, stop + 1) : null;
+  if (tag && !tag.open && wellFormedAttrs_(tag.attrs)) {
+    noteUpperCase_(tag.name, ctx);
+    return { end: tag.end, mark: tagMark_(tag.name.toLowerCase(), true) };
+  }
+  let i = p + 2;
+  while (i < s.length && isTagSpace_(s.charCodeAt(i))) i++;
+  if (!isLetter_(s.charCodeAt(i))) return null;
+  const from = i;
+  while (i < s.length && isNameChar_(s.charCodeAt(i))) i++;
+  const name = s.slice(from, i);
+  // После имени нужен пробел и текст; если до конца только пробелы, решает stripTrailing_.
+  if (!HTML_TAG_NAMES.has(name.toLowerCase()) || !isTagSpace_(s.charCodeAt(i)) || bareTail_(s, i - 1, s.length)) return null;
+  noteUpperCase_(name, ctx);
+  return { end: i, mark: tagMark_(name.toLowerCase(), true) };
+}
+
+/** <BR>, <IMG>: в тексте старый HTML большими буквами — тогда <B> и <P> без пары тоже теги. */
+function noteUpperCase_(name, ctx) {
+  if (UPPER_CASE_RE.test(name) && HTML_TAG_NAMES.has(name.toLowerCase())) ctx.upperCaseHtml = true;
+}
+
+/**
+ * Разбирает «<имя атрибуты>» или «</имя атрибуты>» с позиции p по правилам HTML. Возвращает null, если это не тег,
  * или { name, closing, attrs: [{ name, value, quoted, spaced }], attrText, end, open }.
  * open — тег не закрыт до конца текста (до length): «… <img src=x onerror=alert(1)//».
  */
@@ -416,13 +468,8 @@ function parseTag_(s, p, length) {
     return tag;
   };
 
-  if (closing) {
-    while (i < length && s.charCodeAt(i) !== 62 && s.charCodeAt(i) !== 60) i++;
-    if (i < length && s.charCodeAt(i) === 60 && !bareTail_(s, i, length)) return null;
-    return finish(i);
-  }
-
   let afterQuote = false;
+  let tagsInValues = 0;
   for (;;) {
     const from = i;
     while (i < length && (isTagSpace_(s.charCodeAt(i)) || s.charCodeAt(i) === 47)) i++;
@@ -451,10 +498,11 @@ function parseTag_(s, p, length) {
       attr.value = ''; // «<span class=>»
       i = j;
     } else if (q === 34 || q === 39) {
-      // Значение в кавычках; незакрытая кавычка заканчивается на ближайшем «>».
+      // Значение в кавычках; незакрытая кавычка заканчивается на ближайшем «>». Начало другого тега внутри
+      // значения допускаем один раз на тег, иначе «<b 'x='<b 'x='…» разбирался бы от каждого «<b» до конца текста.
       const close = s.indexOf(s.charAt(j), j + 1);
       attr.quoted = true;
-      if (close >= 0 && close < length) {
+      if (close >= 0 && close < length && !(/<[a-z\/]/i.test(s.slice(j + 1, close)) && tagsInValues++ > 0)) {
         attr.value = s.slice(j + 1, close);
         i = close + 1;
         afterQuote = true; // следующий атрибут может идти без пробела: src="x"onerror="…"
@@ -480,11 +528,22 @@ function parseTag_(s, p, length) {
 /** Тег это или текст: правила — в начале раздела. */
 function isTag_(tag, s, p, ctx, paired) {
   const attrs = tag.attrs;
-  if (attrs.some((a) => a.quoted && ASCII_ATTR_RE.test(a.name))) return true;
-  if (attrs.some((a) => a.value && MARKUP_ATTR_RE.test(a.name) && (a.quoted || !a.spaced))) return true;
+  const named = ELEMENT_NAME_RE.test(tag.name) && wellFormedAttrs_(attrs);
+  // «Color = "white"» в тексте — с пробелами вокруг «=», в разметке их не ставят.
+  if (named && attrs.some((a) => a.quoted && !a.spaced)) return true;
+  // <img src=x onerror=alert(1)//: атрибут разметки со значением (с пробелами вокруг «=» — только в кавычках).
+  // Если остальное не похоже на разметку, нужно «=» без пробелов, атрибут до первого слова текста и не style= и т. п.:
+  // «in <a week. Room style=loft», «Timeline <a month. Background=dark blue» — это текст.
+  const prose = attrs.findIndex((a) => !ATTR_NAME_RE.test(a.name));
+  const markupAttr = (a, k) =>
+    a.value &&
+    MARKUP_ATTR_RE.test(a.name) &&
+    (named ? a.quoted || !a.spaced : !a.spaced && !PROSE_ATTR_RE.test(a.name) && (prose < 0 || k < prose));
+  if (attrs.some(markupAttr)) return true;
   if (tag.open) return false;
   const pairedTag = (paired && paired.has(p)) || ctx.closers.has(pairKey_(tag.name));
-  if (pairedTag && attrs.every((a) => ASCII_ATTR_RE.test(a.name))) return true;
+  // <script x>…</script> из наборов для проверки XSS убираем с содержимым и при странных атрибутах.
+  if (pairedTag && (named || BLOCK_TAG_NAMES.has(tag.name.toLowerCase()))) return true;
   const known = HTML_TAG_NAMES.has(tag.name.toLowerCase());
   // <IMG """>, <BODY onload!#$%…=alert(1)>: известный тег большими буквами, внутри только латиница и «=» или кавычки.
   if (known && UPPER_CASE_RE.test(tag.name) && /[="']/.test(tag.attrText) && /^[\t\n\f\r\x20-\x7e\u0001-\u0005]*$/.test(tag.attrText)) {
@@ -494,6 +553,13 @@ function isTag_(tag, s, p, ctx, paired) {
   if (s.charAt(p - 1) === '<' && s.charAt(tag.end) === '>') return false; // «<<frame>>», «<<TRACK>>»
   // <B> и <Mark> без пары — слова, но в HTML большими буквами («<BR>… <P>») это теги.
   return !TITLE_CASE_RE.test(tag.name) || ctx.upperCaseHtml;
+}
+
+/** Атрибуты как в настоящей разметке: латинские имена; без значения — только checked, nowrap, data-… и т. п. */
+function wellFormedAttrs_(attrs) {
+  return attrs.every(
+    (a) => ATTR_NAME_RE.test(a.name) && (a.value !== null || /[-:]/.test(a.name) || BOOLEAN_ATTR_NAMES.has(a.name.toLowerCase()))
+  );
 }
 
 /** Ссылка <a href=…> — признак спама, даже если сам тег остался текстом. */
@@ -539,7 +605,8 @@ function stripTrailing_(s, ctx) {
       const tag = parseTag_(s, p, length);
       if (tag && tag.open) {
         if (tag.closing) {
-          if (ctx.removed > 0) cut = p; // только если в тексте уже нашлась другая разметка
+          // Только если в тексте уже нашлась другая разметка и имя латинское: «…</b Перезвоните» и «…</bвечером» — текст.
+          if (ctx.removed > 0 && wellFormedAttrs_(tag.attrs) && /^[a-z][a-z0-9:-]*$/i.test(tag.name)) cut = p;
         } else {
           noteLink_(tag, ctx);
           if (isTag_(tag, s, p, ctx, null)) cut = p;
@@ -794,28 +861,93 @@ function spamReason_(lead, input) {
   if (lead.phone.replace(/\D/g, '').length < 5) return 'нет номера телефона';
   // Ссылки ищем и в том, что прислали (там и спрятанные в атрибутах тегов), и в том, что осталось без тегов:
   // «ht<b></b>tps://…» и «[u<b></b>rl=…]» складываются в ссылку, только когда теги убраны.
-  const sent = input.fields.map((field) => field.key + '\n' + field.values.join('\n'));
-  const shown = [lead.name, lead.phone].concat(lead.details.map((d) => d.label + '\n' + d.value));
-  const texts = sent.concat(shown).map(withoutHidden_);
-  if (lead.linkInMarkup || texts.some(hasLinkMarkup_)) return 'ссылка в разметке';
-  if (urlCount_(texts) >= 3) return 'много ссылок';
+  const sent = input.fields.map((field) => withoutHidden_(field.key + '\n' + field.values.join('\n')));
+  const shown = [lead.name, lead.phone].concat(lead.details.map((d) => d.label + '\n' + d.value)).map(withoutHidden_);
+  if (lead.linkInMarkup || sent.some(hasLinkMarkup_) || shown.some(hasLinkMarkup_)) return 'ссылка в разметке';
+  if (urlCount_(sent, shown) >= 3) return 'много ссылок';
   return '';
 }
 
+/** <a href=…> или [url=…], в том числе записанные сущностями: «&lt;a href=…&gt;» в письме видно как разметку. */
 function hasLinkMarkup_(text) {
+  return linkMarkupIn_(text) || (text.indexOf('&') >= 0 && linkMarkupIn_(decodeEntities_(text)));
+}
+
+function linkMarkupIn_(text) {
   return LINK_MARKUP_RE.test(text) || BBCODE_LINK_RE.test(text) || (/href/i.test(text) && LINK_MARKUP_LOOSE_RE.test(text));
 }
 
-/** Сколько разных ссылок: одна и та же (с www и без, в тексте и в теге, «www.x.ee<http://www.x.ee/>») — одна. */
-function urlCount_(texts) {
-  const urls = new Set();
-  texts.forEach((text) => {
+/**
+ * Сколько разных чужих ссылок в том, что прислали (sent), и в том, что осталось без тегов (shown).
+ * Одна и та же ссылка (с www и без, в тексте и в теге, в кавычках «…») — одна; ссылка, обрезанная на лимите
+ * длины поля, — та же, что целая; ссылки на сам сайт не считаем.
+ */
+function urlCount_(sent, shown) {
+  const keys = new Set();
+  const whole = [];
+  const atEnd = new Set();
+  sent.forEach((text) => {
     (text.match(URL_RE) || []).forEach((url) => {
-      const key = url.toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/[\/.,;:!?]+$/, '');
-      if (key) urls.add(key);
+      whole.push(url.toLowerCase());
+      // Ссылка в самом конце поля могла быть обрезана ограничением длины поля на странице (maxlength).
+      if (text.endsWith(url)) atEnd.add(url.toLowerCase());
+      else addUrlKey_(keys, url);
     });
   });
-  return urls.size;
+  whole.sort();
+  atEnd.forEach((url) => {
+    if (!hasLonger_(whole, url)) addUrlKey_(keys, url);
+  });
+  shown.forEach((text) => {
+    (text.match(URL_RE) || []).forEach((url) => {
+      if (!hasPrefixed_(whole, url.toLowerCase())) addUrlKey_(keys, url);
+    });
+  });
+  return keys.size;
+}
+
+/** Ключ ссылки: без http(s):// и www., без точки или кавычки в конце; ссылки на сам сайт не добавляем. */
+function addUrlKey_(keys, url) {
+  const key = url.toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '');
+  let end = key.length;
+  while (end > 0 && URL_TAIL_CHARS.indexOf(key.charAt(end - 1)) >= 0) end--;
+  if (end && !isOwnSite_(key.slice(0, end))) keys.add(key.slice(0, end));
+}
+
+/** Есть ли в отсортированном списке строка, которая начинается с prefix (или равна ему). */
+function hasPrefixed_(sorted, prefix) {
+  const at = lowerBound_(sorted, prefix);
+  return at < sorted.length && sorted[at].startsWith(prefix);
+}
+
+/** Есть ли в отсортированном списке строка длиннее prefix, которая с него начинается. */
+function hasLonger_(sorted, prefix) {
+  let at = lowerBound_(sorted, prefix);
+  while (at < sorted.length && sorted[at] === prefix) at++;
+  return at < sorted.length && sorted[at].startsWith(prefix);
+}
+
+/** Первая позиция в отсортированном списке, где строка не меньше value. */
+function lowerBound_(sorted, value) {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid] < value) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Ссылка на сам сайт: eurolagi.eu/…, www.eurolagi.eu:443/…, www.eurolagi.eu👍 (смайлик сразу после адреса). */
+function isOwnSite_(key) {
+  const cut = key.search(/[\/?#\\]/);
+  const authority = cut < 0 ? key : key.slice(0, cut);
+  const rest = authority.slice(authority.lastIndexOf('@') + 1);
+  const host = /^[a-z0-9.-]*/.exec(rest)[0];
+  if (host.replace(/\.$/, '').replace(/^www\./, '') !== CONFIG.site) return false;
+  // После адреса — порт или смайлик, но не продолжение имени: eurolagi.eu。spam。example, eurolagi.eu%2espam — чужие.
+  return !/[.%\u3002\uff0e\uff61]/.test(rest.slice(host.length));
 }
 
 /** Ключ для поиска повторов: та же форма с теми же данными. */
@@ -872,7 +1004,7 @@ function appendLead_(sheetName, lead, status) {
     text_((lead.test ? 'ТЕСТ · ' : '') + lead.formTitle),
     text_(lead.name),
     text_(lead.phone),
-    text_(lead.details.map((d) => d.label + ': ' + d.value).join('\n')),
+    text_(cutCell_(lead.details.map((d) => d.label + ': ' + d.value).join('\n'))),
     text_(lead.page),
     text_(status),
   ]);
@@ -880,6 +1012,11 @@ function appendLead_(sheetName, lead, status) {
   // Формат даты задаём самой строке: он не зависит от того, как оформлены пустые ячейки листа.
   sheet.getRange(row, 1).setNumberFormat(DATE_FORMAT);
   return row;
+}
+
+/** Детали заявки для ячейки Таблицы: длинные обрезаем до CONFIG.maxCellLength. */
+function cutCell_(text) {
+  return text.length > CONFIG.maxCellLength ? cut_(text, CONFIG.maxCellLength - 1) + '…' : text;
 }
 
 /** Значение как текст: Таблица не превратит его в формулу, число или дату. */
