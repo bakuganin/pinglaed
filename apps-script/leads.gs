@@ -152,6 +152,9 @@ const LINK_MARKUP_RE = /<a[\s/](?:"[^"]*"|'[^']*'|[^<>"'])*?href\s*=/i;
 const LINK_MARKUP_LOOSE_RE = /<a[\s/][^>]{0,300}?\bhref\s*=/i;
 const BBCODE_LINK_RE = /\[url=[^\]\s]{1,500}\]|\[url\][^[\]]{1,500}\[\/url\]/i;
 const URL_RE = /(?:https?:\/\/|www\.)[^\s<>"'[\]()]+/gi;
+// maxlength полей форм сайта (256 — поля Webflow, 64 и 1500 — телефон и сообщение в js/leads.js).
+// Ссылку в конце поля ровно такой длины браузер мог обрезать.
+const PAGE_MAX_LENGTHS = [64, 256, 1500];
 // Знаки в конце найденной ссылки, которые к ней не относятся: «www.x.ee», www.x.ee… — это www.x.ee.
 const URL_TAIL_CHARS = '/.,;:!?»«“”„‘’›‹…–—';
 // Невидимые символы, которыми прячут теги: «<\u200bb>», «<\u2060a href=…>».
@@ -534,7 +537,8 @@ function isTag_(tag, s, p, ctx, paired) {
   // <img src=x onerror=alert(1)//: атрибут разметки со значением (с пробелами вокруг «=» — только в кавычках).
   // Если остальное не похоже на разметку, нужно «=» без пробелов, атрибут до первого слова текста и не style= и т. п.:
   // «in <a week. Room style=loft», «Timeline <a month. Background=dark blue» — это текст.
-  const prose = attrs.findIndex((a) => !ATTR_NAME_RE.test(a.name));
+  // Одни кавычки — не слово текста: «<button ' onclick=alert(1)//>» из наборов для проверки XSS убираем.
+  const prose = attrs.findIndex((a) => !ATTR_NAME_RE.test(a.name) && !/^[\\"'\u0060\u2018\u2019\u201c\u201d]+$/.test(a.name));
   const markupAttr = (a, k) =>
     a.value &&
     MARKUP_ATTR_RE.test(a.name) &&
@@ -546,7 +550,8 @@ function isTag_(tag, s, p, ctx, paired) {
   if (pairedTag && (named || BLOCK_TAG_NAMES.has(tag.name.toLowerCase()))) return true;
   const known = HTML_TAG_NAMES.has(tag.name.toLowerCase());
   // <IMG """>, <BODY onload!#$%…=alert(1)>: известный тег большими буквами, внутри только латиница и «=» или кавычки.
-  if (known && UPPER_CASE_RE.test(tag.name) && /[="']/.test(tag.attrText) && /^[\t\n\f\r\x20-\x7e\u0001-\u0005]*$/.test(tag.attrText)) {
+  // Без «<» внутри: тег, растянутый через другие («<BR '…<BR '…>»), не проверяем — от каждого «<BR» это долго.
+  if (known && UPPER_CASE_RE.test(tag.name) && /[="']/.test(tag.attrText) && tag.attrText.indexOf('<') < 0 && /^[\t\n\f\r\x20-\x7e\u0001-\u0005]*$/.test(tag.attrText)) {
     return true;
   }
   if (!known || attrs.length) return false;
@@ -864,7 +869,9 @@ function spamReason_(lead, input) {
   const sent = input.fields.map((field) => withoutHidden_(field.key + '\n' + field.values.join('\n')));
   const shown = [lead.name, lead.phone].concat(lead.details.map((d) => d.label + '\n' + d.value)).map(withoutHidden_);
   if (lead.linkInMarkup || sent.some(hasLinkMarkup_) || shown.some(hasLinkMarkup_)) return 'ссылка в разметке';
-  if (urlCount_(sent, shown) >= 3) return 'много ссылок';
+  // Поле длиной ровно в maxlength могло быть обрезано на странице.
+  const cut = input.fields.map((field) => PAGE_MAX_LENGTHS.indexOf(field.values[field.values.length - 1].length) >= 0);
+  if (urlCount_(sent, shown, cut) >= 3) return 'много ссылок';
   return '';
 }
 
@@ -879,18 +886,19 @@ function linkMarkupIn_(text) {
 
 /**
  * Сколько разных чужих ссылок в том, что прислали (sent), и в том, что осталось без тегов (shown).
- * Одна и та же ссылка (с www и без, в тексте и в теге, в кавычках «…») — одна; ссылка, обрезанная на лимите
- * длины поля, — та же, что целая; ссылки на сам сайт не считаем.
+ * Одна и та же ссылка (с www и без, в тексте и в теге, в кавычках «…») — одна. Ссылка в конце поля, заполненного
+ * до maxlength (cut), могла быть обрезана: если она — начало другой ссылки, это та же ссылка. Ссылки на сам сайт
+ * не считаем.
  */
-function urlCount_(sent, shown) {
+function urlCount_(sent, shown, cut) {
   const keys = new Set();
   const whole = [];
   const atEnd = new Set();
-  sent.forEach((text) => {
+  sent.forEach((text, k) => {
     (text.match(URL_RE) || []).forEach((url) => {
       whole.push(url.toLowerCase());
-      // Ссылка в самом конце поля могла быть обрезана ограничением длины поля на странице (maxlength).
-      if (text.endsWith(url)) atEnd.add(url.toLowerCase());
+      // Ссылка в самом конце поля, заполненного до maxlength, могла быть обрезана браузером.
+      if (cut[k] && text.endsWith(url)) atEnd.add(url.toLowerCase());
       else addUrlKey_(keys, url);
     });
   });
