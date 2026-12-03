@@ -155,7 +155,7 @@ const URL_RE = /(?:https?:\/\/|www\.)[^\s<>"'[\]()]+/gi;
 // maxlength полей форм сайта (256 — поля Webflow, 64 и 1500 — телефон и сообщение в js/leads.js).
 // Ссылку в конце поля ровно такой длины браузер мог обрезать.
 const PAGE_MAX_LENGTHS = [64, 256, 1500];
-// Переносы строк бывают только в textarea «Сообщение» (js/leads.js): из input браузер их убирает.
+// CR и LF бывают только в textarea «Сообщение» (js/leads.js): из input браузер их убирает.
 const TEXTAREA_MAX_LENGTH = 1500;
 // Знаки в конце найденной ссылки, которые к ней не относятся: «www.x.ee», www.x.ee… — это www.x.ee.
 const URL_TAIL_CHARS = '/.,;:!?»«“”„‘’›‹…–—';
@@ -277,6 +277,8 @@ function readInput_(e) {
       return;
     }
     if (!value || CONSENT_FIELD.test(key)) return;
+    // CR и LF бывают только в textarea: из input браузер их убирает, а \v и U+2028 оставляет (clean_ делает из них \n).
+    const lines = value.indexOf('\n') >= 0 && /[\r\n]/.test(String(pair[1]));
     // Поле с тем же именем (несколько галочек) — ещё одно значение того же поля.
     if (key in position) {
       const field = fields[position[key]];
@@ -284,12 +286,13 @@ function readInput_(e) {
       if (room > 0) {
         field.values.push(cut_(value, room));
         field.size += Math.min(value.length, room);
+        field.lines = lines;
       }
       return;
     }
     if (fields.length >= CONFIG.maxFields) return;
     position[key] = fields.length;
-    fields.push({ key: key, values: [value], size: value.length });
+    fields.push({ key: key, values: [value], size: value.length, lines: lines });
   });
   return { service: service, fields: fields };
 }
@@ -871,17 +874,18 @@ function spamReason_(lead, input) {
   const sent = input.fields.map((field) => withoutHidden_(field.key + '\n' + field.values.join('\n')));
   const shown = [lead.name, lead.phone].concat(lead.details.map((d) => d.label + '\n' + d.value)).map(withoutHidden_);
   if (lead.linkInMarkup || sent.some(hasLinkMarkup_) || shown.some(hasLinkMarkup_)) return 'ссылка в разметке';
-  const cut = input.fields.map((field) => cutByPage_(field.values[field.values.length - 1]));
+  const cut = input.fields.map((field) => cutByPage_(field.values[field.values.length - 1], field.lines));
   if (urlCount_(sent, shown, cut) >= 3) return 'много ссылок';
   return '';
 }
 
 /**
- * Могло ли значение быть обрезано на странице по maxlength: длина ровно как у поля сайта. Многострочное
- * значение — только из textarea; перенос строки браузер считает за один символ, а старые Safari — за два (CRLF).
+ * Могло ли значение быть обрезано на странице по maxlength: длина ровно как у поля сайта. lines — в присланном
+ * значении были CR или LF, то есть оно из textarea; там перенос строки браузер считает за один символ, а старые
+ * Safari — за два (CRLF). Остальные переносы (из Word и т. п.) бывают и в input, для них длина та же, что у строки.
  */
-function cutByPage_(value) {
-  const breaks = value.split('\n').length - 1;
+function cutByPage_(value, lines) {
+  const breaks = lines ? value.split('\n').length - 1 : 0;
   if (!breaks) return PAGE_MAX_LENGTHS.indexOf(value.length) >= 0;
   return value.length === TEXTAREA_MAX_LENGTH || value.length + breaks === TEXTAREA_MAX_LENGTH;
 }
