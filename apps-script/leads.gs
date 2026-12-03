@@ -155,6 +155,8 @@ const URL_RE = /(?:https?:\/\/|www\.)[^\s<>"'[\]()]+/gi;
 // maxlength полей форм сайта (256 — поля Webflow, 64 и 1500 — телефон и сообщение в js/leads.js).
 // Ссылку в конце поля ровно такой длины браузер мог обрезать.
 const PAGE_MAX_LENGTHS = [64, 256, 1500];
+// Переносы строк бывают только в textarea «Сообщение» (js/leads.js): из input браузер их убирает.
+const TEXTAREA_MAX_LENGTH = 1500;
 // Знаки в конце найденной ссылки, которые к ней не относятся: «www.x.ee», www.x.ee… — это www.x.ee.
 const URL_TAIL_CHARS = '/.,;:!?»«“”„‘’›‹…–—';
 // Невидимые символы, которыми прячут теги: «<\u200bb>», «<\u2060a href=…>».
@@ -869,10 +871,19 @@ function spamReason_(lead, input) {
   const sent = input.fields.map((field) => withoutHidden_(field.key + '\n' + field.values.join('\n')));
   const shown = [lead.name, lead.phone].concat(lead.details.map((d) => d.label + '\n' + d.value)).map(withoutHidden_);
   if (lead.linkInMarkup || sent.some(hasLinkMarkup_) || shown.some(hasLinkMarkup_)) return 'ссылка в разметке';
-  // Поле длиной ровно в maxlength могло быть обрезано на странице.
-  const cut = input.fields.map((field) => PAGE_MAX_LENGTHS.indexOf(field.values[field.values.length - 1].length) >= 0);
+  const cut = input.fields.map((field) => cutByPage_(field.values[field.values.length - 1]));
   if (urlCount_(sent, shown, cut) >= 3) return 'много ссылок';
   return '';
+}
+
+/**
+ * Могло ли значение быть обрезано на странице по maxlength: длина ровно как у поля сайта. Многострочное
+ * значение — только из textarea; перенос строки браузер считает за один символ, а старые Safari — за два (CRLF).
+ */
+function cutByPage_(value) {
+  const breaks = value.split('\n').length - 1;
+  if (!breaks) return PAGE_MAX_LENGTHS.indexOf(value.length) >= 0;
+  return value.length === TEXTAREA_MAX_LENGTH || value.length + breaks === TEXTAREA_MAX_LENGTH;
 }
 
 /** <a href=…> или [url=…], в том числе записанные сущностями: «&lt;a href=…&gt;» в письме видно как разметку. */
