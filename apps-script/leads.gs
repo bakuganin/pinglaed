@@ -37,6 +37,8 @@ const CONFIG = Object.freeze({
   maxFields: 40,
   maxPairs: 200,
   maxValueLength: 2000,
+  // Имя показываем целиком: у полей имени на сайте maxlength=256, а в имя иногда пишут саму просьбу.
+  maxNameLength: 256,
   // До удаления тегов поле может быть длиннее: в заявку всё равно попадает не больше maxValueLength символов.
   maxRawValueLength: 4000,
   maxRawKeyLength: 300,
@@ -842,7 +844,7 @@ function buildLead_(input) {
     const value = cut_(values.join(', '), CONFIG.maxValueLength).trim();
     if (!value) return; // в поле были только теги
     if (!lead.name && NAME_FIELD.test(label)) {
-      lead.name = cut_(value, 200);
+      lead.name = cut_(value, CONFIG.maxNameLength);
     } else if (!lead.phone && PHONE_FIELD.test(label)) {
       lead.phone = cut_(value, 100);
     } else {
